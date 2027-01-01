@@ -1,22 +1,37 @@
-FROM --platform=$BUILDPLATFORM node:22 AS builder
+# syntax=docker/dockerfile:1.7
 
+FROM node:22-slim AS base
 WORKDIR /calcom
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates openssl \
+  && rm -rf /var/lib/apt/lists/*
 
-## If we want to read any ENV variable from .env file, we need to first accept and pass it as an argument to the Dockerfile
+FROM --platform=$BUILDPLATFORM base AS pruner
+COPY . .
+RUN npx --yes turbo@2.7.1 prune --scope=@calcom/web --scope=@calcom/trpc --docker
+
+FROM --platform=$BUILDPLATFORM base AS deps
+COPY .yarnrc.yml ./
+COPY .yarn ./.yarn
+COPY --from=pruner /calcom/out/json/ ./
+COPY --from=pruner /calcom/out/yarn.lock ./yarn.lock
+RUN --mount=type=cache,id=cal-yarn-cache,target=/calcom/.yarn/cache,sharing=locked \
+  yarn install --immutable
+
+FROM --platform=$BUILDPLATFORM deps AS builder
+
 ARG NEXT_PUBLIC_LICENSE_CONSENT
 ARG NEXT_PUBLIC_WEBSITE_TERMS_URL
 ARG NEXT_PUBLIC_WEBSITE_PRIVACY_POLICY_URL
 ARG CALCOM_TELEMETRY_DISABLED
-ARG DATABASE_URL
-ARG NEXTAUTH_SECRET=secret
-ARG CALENDSO_ENCRYPTION_KEY=secret
-ARG MAX_OLD_SPACE_SIZE=6144
 ARG NEXT_PUBLIC_API_V2_URL
 ARG CSP_POLICY
-
-## We need these variables as required by Next.js build to create rewrites
 ARG NEXT_PUBLIC_SINGLE_ORG_SLUG
 ARG ORGANIZATIONS_ENABLED
+ARG MAX_OLD_SPACE_SIZE=4096
+ARG SKIP_TYPECHECK=0
+ARG DISABLE_SOURCE_MAPS=0
+ARG EMBED_FINGERPRINT=docker
 
 ENV NEXT_PUBLIC_WEBAPP_URL=http://NEXT_PUBLIC_WEBAPP_URL_PLACEHOLDER \
   NEXT_PUBLIC_API_V2_URL=$NEXT_PUBLIC_API_V2_URL \
@@ -24,71 +39,80 @@ ENV NEXT_PUBLIC_WEBAPP_URL=http://NEXT_PUBLIC_WEBAPP_URL_PLACEHOLDER \
   NEXT_PUBLIC_WEBSITE_TERMS_URL=$NEXT_PUBLIC_WEBSITE_TERMS_URL \
   NEXT_PUBLIC_WEBSITE_PRIVACY_POLICY_URL=$NEXT_PUBLIC_WEBSITE_PRIVACY_POLICY_URL \
   CALCOM_TELEMETRY_DISABLED=$CALCOM_TELEMETRY_DISABLED \
-  DATABASE_URL=$DATABASE_URL \
-  DATABASE_DIRECT_URL=$DATABASE_URL \
-  NEXTAUTH_SECRET=${NEXTAUTH_SECRET} \
-  CALENDSO_ENCRYPTION_KEY=${CALENDSO_ENCRYPTION_KEY} \
+  DATABASE_URL=postgresql://placeholder:placeholder@localhost:5432/placeholder \
+  DATABASE_DIRECT_URL=postgresql://placeholder:placeholder@localhost:5432/placeholder \
+  NEXTAUTH_SECRET=build-only-placeholder \
+  CALENDSO_ENCRYPTION_KEY=build-only-placeholder \
   NEXT_PUBLIC_SINGLE_ORG_SLUG=$NEXT_PUBLIC_SINGLE_ORG_SLUG \
   ORGANIZATIONS_ENABLED=$ORGANIZATIONS_ENABLED \
   NODE_OPTIONS=--max-old-space-size=${MAX_OLD_SPACE_SIZE} \
   BUILD_STANDALONE=true \
+  NEXT_TELEMETRY_DISABLED=1 \
+  SKIP_TYPECHECK=$SKIP_TYPECHECK \
+  DISABLE_SOURCE_MAPS=$DISABLE_SOURCE_MAPS \
   CSP_POLICY=$CSP_POLICY
 
-COPY package.json yarn.lock .yarnrc.yml playwright.config.ts turbo.json i18n.json ./
-COPY .yarn ./.yarn
-COPY apps/web ./apps/web
-COPY apps/api/v2 ./apps/api/v2
-COPY packages ./packages
+COPY --from=pruner /calcom/out/full/ ./
+COPY turbo.json i18n.json ./
+COPY scripts/seed-app-store.ts ./scripts/seed-app-store.ts
 
-RUN yarn config set httpTimeout 1200000
-RUN npx turbo prune --scope=@calcom/web --scope=@calcom/trpc --docker
-RUN yarn install
-# Build and make embed servable from web/public/embed folder
+RUN yarn workspace @calcom/prisma exec prisma generate
 RUN yarn workspace @calcom/trpc run build
-RUN yarn --cwd packages/embeds/embed-core workspace @calcom/embed-core run build
+RUN NEXT_PUBLIC_EMBED_FINGER_PRINT="${EMBED_FINGERPRINT}" \
+  NEXT_PUBLIC_EMBED_VERSION="$(node -p "require('./packages/embeds/embed-core/package.json').version")" \
+  yarn --cwd packages/embeds/embed-core workspace @calcom/embed-core run __build
 RUN yarn --cwd apps/web workspace @calcom/web run copy-app-store-static
-RUN yarn --cwd apps/web workspace @calcom/web run build
-RUN rm -rf node_modules/.cache .yarn/cache apps/web/.next/cache
+RUN --mount=type=cache,id=cal-next-cache,target=/calcom/apps/web/.next/cache,sharing=locked \
+  yarn --cwd apps/web exec next build
+RUN node_modules/.bin/esbuild scripts/seed-app-store.ts \
+  --bundle \
+  --platform=node \
+  --target=node22 \
+  --format=cjs \
+  --outfile=dist/seed-app-store.cjs
 
-FROM node:22 AS builder-two
+FROM base AS migrator-deps
+WORKDIR /calcom/migrator
+RUN --mount=type=cache,id=cal-migrator-npm-cache,target=/root/.npm,sharing=locked \
+  npm install --no-save --omit=dev --no-audit --no-fund prisma@6.16.1
 
+FROM base AS migrator
 WORKDIR /calcom
-ARG NEXT_PUBLIC_WEBAPP_URL=http://localhost:3000
-
 ENV NODE_ENV=production
+COPY --from=migrator-deps /calcom/migrator/node_modules ./migrator/node_modules
+COPY --from=builder /calcom/packages/prisma/schema.prisma ./packages/prisma/schema.prisma
+COPY --from=builder /calcom/packages/prisma/migrations ./packages/prisma/migrations
+COPY --from=builder /calcom/dist/seed-app-store.cjs ./dist/seed-app-store.cjs
+CMD ["/calcom/migrator/node_modules/.bin/prisma", "migrate", "deploy", "--schema", "/calcom/packages/prisma/schema.prisma"]
 
-COPY package.json .yarnrc.yml turbo.json i18n.json ./
-COPY .yarn ./.yarn
-COPY --from=builder /calcom/yarn.lock ./yarn.lock
-COPY --from=builder /calcom/node_modules ./node_modules
-COPY --from=builder /calcom/packages ./packages
-COPY --from=builder /calcom/apps/web ./apps/web
-COPY --from=builder /calcom/packages/prisma/schema.prisma ./prisma/schema.prisma
-COPY scripts scripts
-RUN chmod +x scripts/*
-
-# Save value used during this build stage. If NEXT_PUBLIC_WEBAPP_URL and BUILT_NEXT_PUBLIC_WEBAPP_URL differ at
-# run-time, then start.sh will find/replace static values again.
-ENV NEXT_PUBLIC_WEBAPP_URL=$NEXT_PUBLIC_WEBAPP_URL \
-  BUILT_NEXT_PUBLIC_WEBAPP_URL=$NEXT_PUBLIC_WEBAPP_URL
-
-RUN scripts/replace-placeholder.sh http://NEXT_PUBLIC_WEBAPP_URL_PLACEHOLDER ${NEXT_PUBLIC_WEBAPP_URL}
-
-FROM node:22 AS runner
-
+FROM base AS runner
 WORKDIR /calcom
 
-RUN apt-get update && apt-get install -y --no-install-recommends netcat-openbsd wget && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder-two /calcom ./
 ARG NEXT_PUBLIC_WEBAPP_URL=http://localhost:3000
-ENV NEXT_PUBLIC_WEBAPP_URL=$NEXT_PUBLIC_WEBAPP_URL \
-  BUILT_NEXT_PUBLIC_WEBAPP_URL=$NEXT_PUBLIC_WEBAPP_URL
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+  HOSTNAME=0.0.0.0 \
+  PORT=3000 \
+  NEXT_TELEMETRY_DISABLED=1 \
+  BUILT_NEXT_PUBLIC_WEBAPP_URL=http://NEXT_PUBLIC_WEBAPP_URL_PLACEHOLDER \
+  NEXT_PUBLIC_WEBAPP_URL=$NEXT_PUBLIC_WEBAPP_URL \
+  RUN_MIGRATIONS=true \
+  RUN_SEED=true
+
+COPY --from=builder /calcom/apps/web/.next/standalone ./
+COPY --from=builder /calcom/apps/web/.next/static ./apps/web/.next/static
+COPY --from=builder /calcom/apps/web/public ./apps/web/public
+COPY --from=builder /calcom/dist/seed-app-store.cjs ./dist/seed-app-store.cjs
+COPY --from=builder /calcom/packages/prisma/schema.prisma ./packages/prisma/schema.prisma
+COPY --from=builder /calcom/packages/prisma/migrations ./packages/prisma/migrations
+COPY --from=builder /calcom/packages/i18n/locales ./packages/i18n/locales
+COPY --from=migrator-deps /calcom/migrator/node_modules ./migrator/node_modules
+COPY scripts/start.sh scripts/replace-placeholder.sh ./scripts/
+RUN chmod +x /calcom/scripts/start.sh /calcom/scripts/replace-placeholder.sh
+
 EXPOSE 3000
 
-HEALTHCHECK --interval=30s --timeout=30s --retries=5 \
-  CMD wget --spider http://localhost:3000 || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:3000/').then((r)=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
 
 CMD ["/calcom/scripts/start.sh"]

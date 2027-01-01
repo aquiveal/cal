@@ -14,7 +14,54 @@ import { AppCategories } from "@calcom/prisma/enums";
 dotEnv.config({ path: path.resolve(__dirname, "../.env") });
 dotEnv.config({ path: path.resolve(__dirname, "../.env.appStore") });
 
+export type ExistingAppRecord = {
+  slug: string;
+  dirName: string;
+  categories: AppCategories[];
+  enabled: boolean;
+  keys: Prisma.JsonValue | null;
+};
+
+type ExistingAppIndex = {
+  bySlug: Map<string, ExistingAppRecord>;
+  byDirName: Map<string, ExistingAppRecord>;
+};
+
+function buildExistingAppIndex(apps: ExistingAppRecord[]): ExistingAppIndex {
+  const bySlug = new Map<string, ExistingAppRecord>();
+  const byDirName = new Map<string, ExistingAppRecord>();
+  for (const app of apps) {
+    bySlug.set(app.slug, app);
+    byDirName.set(app.dirName, app);
+  }
+  return { bySlug, byDirName };
+}
+
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+export function hasAppChanged(
+  foundApp: ExistingAppRecord,
+  next: {
+    slug: string;
+    dirName: string;
+    categories: Prisma.AppCreateInput["categories"];
+    enabled: boolean;
+    keys?: Prisma.AppCreateInput["keys"];
+  }
+): boolean {
+  if (foundApp.slug !== next.slug) return true;
+  if (foundApp.dirName !== next.dirName) return true;
+  if (foundApp.enabled !== next.enabled) return true;
+  if (!stableJsonEqual(foundApp.categories, next.categories)) return true;
+  if (next.keys !== undefined && !stableJsonEqual(foundApp.keys, next.keys)) return true;
+  return false;
+}
+
 async function createApp(
+  index: ExistingAppIndex,
   /** The App identifier in the DB also used for public page in `/apps/[slug]` */
   slug: Prisma.AppCreateInput["slug"],
   /** The directory name for `/packages/app-store/[dirName]` */
@@ -26,28 +73,7 @@ async function createApp(
   isTemplate?: boolean
 ) {
   try {
-    const foundApp = await prisma.app.findFirst({
-      /**
-       * slug and dirName both are unique and any of them can be used to find the app uniquely
-       * Using both here allows us to rename(after the app has been seeded already) `slug` or `dirName` while still finding the app to apply the change on.
-       * Note: dirName is legacy and it is same as slug for all apps created through App-Store Cli.
-       * - Take the case there was an app with slug `myvideo` and dirName `dirName-1` and that got seeded. Now, someone wants to rename the slug to `my-video`(more readable) for the app keeping dirName same.
-       *    This would make this fn to be called with slug `my-video` and dirName `dirName-1`.
-       *    Now, we can find the app because dirName would still match.
-       * - Similar, if someone changes dirName keeping slug same, we can find the app because slug would still match.
-       * - If both dirName and slug are changed, it will be added as a new entry in the DB.
-       */
-      where: {
-        OR: [
-          {
-            slug,
-          },
-          {
-            dirName,
-          },
-        ],
-      },
-    });
+    const foundApp = index.bySlug.get(slug) ?? index.byDirName.get(dirName);
 
     // Only enable apps if they have valid keys (or don't require keys)
     const keysToValidate = (keys ?? foundApp?.keys) as Prisma.JsonValue | undefined;
@@ -64,19 +90,44 @@ async function createApp(
       await prisma.app.create({
         data,
       });
+      const createdRecord: ExistingAppRecord = {
+        slug,
+        dirName,
+        categories: Array.isArray(categories) ? categories : [],
+        enabled,
+        keys: (keys ?? null) as Prisma.JsonValue | null,
+      };
+      index.bySlug.set(slug, createdRecord);
+      index.byDirName.set(dirName, createdRecord);
       console.log(`📲 Created ${isTemplate ? "template" : "app"}: '${slug}'`);
     } else {
-      // We know that the app exists, so either it would have the same slug or dirName
-      // Because update query can't have both slug and dirName, try to find the app to update by slug and dirName one by one
-      // if there would have been a unique App.uuid, that never changes, we could have used that in update query.
-      await prisma.app.update({
-        where: { slug: foundApp.slug },
-        data,
-      });
-      await prisma.app.update({
-        where: { dirName: foundApp.dirName },
-        data,
-      });
+      if (!hasAppChanged(foundApp, data)) {
+        return;
+      }
+
+      if (foundApp.slug !== slug) {
+        await prisma.app.update({
+          where: { slug: foundApp.slug },
+          data,
+        });
+      } else {
+        await prisma.app.update({
+          where: { dirName: foundApp.dirName },
+          data,
+        });
+      }
+
+      index.bySlug.delete(foundApp.slug);
+      index.byDirName.delete(foundApp.dirName);
+      const updatedRecord: ExistingAppRecord = {
+        slug,
+        dirName,
+        categories: Array.isArray(categories) ? categories : foundApp.categories,
+        enabled,
+        keys: (keys !== undefined ? keys : foundApp.keys) as Prisma.JsonValue | null,
+      };
+      index.bySlug.set(slug, updatedRecord);
+      index.byDirName.set(dirName, updatedRecord);
       console.log(`📲 Updated ${isTemplate ? "template" : "app"}: '${slug}'`);
     }
 
@@ -92,30 +143,41 @@ async function createApp(
 }
 
 export default async function main() {
+  const existingApps = await prisma.app.findMany({
+    select: {
+      slug: true,
+      dirName: true,
+      categories: true,
+      enabled: true,
+      keys: true,
+    },
+  });
+  const index = buildExistingAppIndex(existingApps);
+
   // Calendar apps
-  await createApp("apple-calendar", "applecalendar", ["calendar"], "apple_calendar");
+  await createApp(index, "apple-calendar", "applecalendar", ["calendar"], "apple_calendar");
   if (
     process.env.BASECAMP3_CLIENT_ID &&
     process.env.BASECAMP3_CLIENT_SECRET &&
     process.env.BASECAMP3_USER_AGENT
   ) {
-    await createApp("basecamp3", "basecamp3", ["other"], "basecamp3_other", {
+    await createApp(index, "basecamp3", "basecamp3", ["other"], "basecamp3_other", {
       client_id: process.env.BASECAMP3_CLIENT_ID,
       client_secret: process.env.BASECAMP3_CLIENT_SECRET,
       user_agent: process.env.BASECAMP3_USER_AGENT,
     });
   }
-  await createApp("caldav-calendar", "caldavcalendar", ["calendar"], "caldav_calendar");
+  await createApp(index, "caldav-calendar", "caldavcalendar", ["calendar"], "caldav_calendar");
   try {
     const { client_secret, client_id, redirect_uris } = JSON.parse(
       process.env.GOOGLE_API_CREDENTIALS || ""
     ).web;
-    await createApp("google-calendar", "googlecalendar", ["calendar"], "google_calendar", {
+    await createApp(index, "google-calendar", "googlecalendar", ["calendar"], "google_calendar", {
       client_id,
       client_secret,
       redirect_uris,
     });
-    await createApp("google-meet", "googlevideo", ["conferencing"], "google_video", {
+    await createApp(index, "google-meet", "googlevideo", ["conferencing"], "google_video", {
       client_id,
       client_secret,
       redirect_uris,
@@ -124,11 +186,11 @@ export default async function main() {
     if (e instanceof Error) console.error("Error adding google credentials to DB:", e.message);
   }
   if (process.env.MS_GRAPH_CLIENT_ID && process.env.MS_GRAPH_CLIENT_SECRET) {
-    await createApp("office365-calendar", "office365calendar", ["calendar"], "office365_calendar", {
+    await createApp(index, "office365-calendar", "office365calendar", ["calendar"], "office365_calendar", {
       client_id: process.env.MS_GRAPH_CLIENT_ID,
       client_secret: process.env.MS_GRAPH_CLIENT_SECRET,
     });
-    await createApp("msteams", "office365video", ["conferencing"], "office365_video", {
+    await createApp(index, "msteams", "office365video", ["conferencing"], "office365_video", {
       client_id: process.env.MS_GRAPH_CLIENT_ID,
       client_secret: process.env.MS_GRAPH_CLIENT_SECRET,
     });
@@ -138,7 +200,7 @@ export default async function main() {
     process.env.LARK_OPEN_APP_SECRET &&
     process.env.LARK_OPEN_VERIFICATION_TOKEN
   ) {
-    await createApp("lark-calendar", "larkcalendar", ["calendar"], "lark_calendar", {
+    await createApp(index, "lark-calendar", "larkcalendar", ["calendar"], "lark_calendar", {
       app_id: process.env.LARK_OPEN_APP_ID,
       app_secret: process.env.LARK_OPEN_APP_SECRET,
       open_verification_token: process.env.LARK_OPEN_VERIFICATION_TOKEN,
@@ -146,54 +208,54 @@ export default async function main() {
   }
   // Video apps
   if (process.env.DAILY_API_KEY) {
-    await createApp("daily-video", "dailyvideo", ["conferencing"], "daily_video", {
+    await createApp(index, "daily-video", "dailyvideo", ["conferencing"], "daily_video", {
       api_key: process.env.DAILY_API_KEY,
       scale_plan: process.env.DAILY_SCALE_PLAN,
     });
   }
   if (process.env.TANDEM_CLIENT_ID && process.env.TANDEM_CLIENT_SECRET) {
-    await createApp("tandem", "tandemvideo", ["conferencing"], "tandem_video", {
+    await createApp(index, "tandem", "tandemvideo", ["conferencing"], "tandem_video", {
       client_id: process.env.TANDEM_CLIENT_ID as string,
       client_secret: process.env.TANDEM_CLIENT_SECRET as string,
       base_url: (process.env.TANDEM_BASE_URL as string) || "https://tandem.chat",
     });
   }
   if (process.env.ZOOM_CLIENT_ID && process.env.ZOOM_CLIENT_SECRET) {
-    await createApp("zoom", "zoomvideo", ["conferencing"], "zoom_video", {
+    await createApp(index, "zoom", "zoomvideo", ["conferencing"], "zoom_video", {
       client_id: process.env.ZOOM_CLIENT_ID,
       client_secret: process.env.ZOOM_CLIENT_SECRET,
     });
   }
-  await createApp("jitsi", "jitsivideo", ["conferencing"], "jitsi_video");
+  await createApp(index, "jitsi", "jitsivideo", ["conferencing"], "jitsi_video");
   // Other apps
   if (process.env.HUBSPOT_CLIENT_ID && process.env.HUBSPOT_CLIENT_SECRET) {
-    await createApp("hubspot", "hubspot", ["crm"], "hubspot_other_calendar", {
+    await createApp(index, "hubspot", "hubspot", ["crm"], "hubspot_other_calendar", {
       client_id: process.env.HUBSPOT_CLIENT_ID,
       client_secret: process.env.HUBSPOT_CLIENT_SECRET,
     });
   }
   if (process.env.SALESFORCE_CONSUMER_KEY && process.env.SALESFORCE_CONSUMER_SECRET) {
-    await createApp("salesforce", "salesforce", ["crm"], "salesforce_other_calendar", {
+    await createApp(index, "salesforce", "salesforce", ["crm"], "salesforce_other_calendar", {
       consumer_key: process.env.SALESFORCE_CONSUMER_KEY,
       consumer_secret: process.env.SALESFORCE_CONSUMER_SECRET,
     });
   }
   if (process.env.ZOHOCRM_CLIENT_ID && process.env.ZOHOCRM_CLIENT_SECRET) {
-    await createApp("zohocrm", "zohocrm", ["crm"], "zohocrm_other_calendar", {
+    await createApp(index, "zohocrm", "zohocrm", ["crm"], "zohocrm_other_calendar", {
       client_id: process.env.ZOHOCRM_CLIENT_ID,
       client_secret: process.env.ZOHOCRM_CLIENT_SECRET,
     });
   }
 
-  await createApp("wipe-my-cal", "wipemycalother", ["automation"], "wipemycal_other");
+  await createApp(index, "wipe-my-cal", "wipemycalother", ["automation"], "wipemycal_other");
   if (process.env.GIPHY_API_KEY) {
-    await createApp("giphy", "giphy", ["other"], "giphy_other", {
+    await createApp(index, "giphy", "giphy", ["other"], "giphy_other", {
       api_key: process.env.GIPHY_API_KEY,
     });
   }
 
   if (process.env.VITAL_API_KEY && process.env.VITAL_WEBHOOK_SECRET) {
-    await createApp("vital-automation", "vital", ["automation"], "vital_other", {
+    await createApp(index, "vital-automation", "vital", ["automation"], "vital_other", {
       mode: process.env.VITAL_DEVELOPMENT_MODE || "sandbox",
       region: process.env.VITAL_REGION || "us",
       api_key: process.env.VITAL_API_KEY,
@@ -202,16 +264,16 @@ export default async function main() {
   }
 
   if (process.env.ZAPIER_INVITE_LINK) {
-    await createApp("zapier", "zapier", ["automation"], "zapier_automation", {
+    await createApp(index, "zapier", "zapier", ["automation"], "zapier_automation", {
       invite_link: process.env.ZAPIER_INVITE_LINK,
     });
   }
-  await createApp("make", "make", ["automation"], "make_automation", {
+  await createApp(index, "make", "make", ["automation"], "make_automation", {
     invite_link: "https://make.com/en/hq/app-invitation/6cb2772b61966508dd8f414ba3b44510",
   });
 
   if (process.env.HUDDLE01_API_TOKEN) {
-    await createApp("huddle01", "huddle01video", ["conferencing"], "huddle01_video", {
+    await createApp(index, "huddle01", "huddle01video", ["conferencing"], "huddle01_video", {
       apiKey: process.env.HUDDLE01_API_TOKEN,
     });
   }
@@ -225,7 +287,7 @@ export default async function main() {
     process.env.PAYMENT_FEE_FIXED &&
     process.env.PAYMENT_FEE_PERCENTAGE
   ) {
-    await createApp("stripe", "stripepayment", ["payment"], "stripe_payment", {
+    await createApp(index, "stripe", "stripepayment", ["payment"], "stripe_payment", {
       client_id: process.env.STRIPE_CLIENT_ID,
       client_secret: process.env.STRIPE_PRIVATE_KEY,
       payment_fee_fixed: Number(process.env.PAYMENT_FEE_FIXED),
@@ -236,7 +298,7 @@ export default async function main() {
   }
 
   if (process.env.CLOSECOM_CLIENT_ID && process.env.CLOSECOM_CLIENT_SECRET) {
-    await createApp("closecom", "closecom", ["crm"], "closecom_crm", {
+    await createApp(index, "closecom", "closecom", ["crm"], "closecom_crm", {
       client_id: process.env.CLOSECOM_CLIENT_ID,
       client_secret: process.env.CLOSECOM_CLIENT_SECRET,
     });
@@ -252,6 +314,7 @@ export default async function main() {
     );
 
     await createApp(
+      index,
       app.slug,
       app.dirName ?? app.slug,
       validatedCategories,

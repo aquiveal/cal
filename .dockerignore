@@ -10,17 +10,43 @@ dist
 build
 **/build
 
-# Git
+# Git & CI
 .git
 .github
+.husky
+.changeset
 
-# Testing
+# Testing & fixtures
 coverage
 **/coverage
 test-results
 **/test-results
 .turbo
 **/.turbo
+__checks__
+vitest-mocks
+apps/web/playwright
+apps/web/test
+**/*.test.*
+**/*.spec.*
+**/*.e2e.*
+**/*.integration-test.*
+
+# Unrelated apps & tooling
+apps/docs
+example-apps
+deploy
+
+# Editor, AI, & agent metadata
+.claude
+.cursor
+.opencode
+.vscode
+.snaplet
+agents
+specs
+plans
+docs
 
 # Logs
 *.log
@@ -31,6 +57,3 @@ yarn-error.log*
 # OS
 .DS_Store
 Thumbs.db
-
-# Examples and docs
-docs

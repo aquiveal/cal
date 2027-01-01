@@ -1,4 +1,4 @@
-import { it, expect, describe, beforeAll } from "vitest";
+import { it, expect, describe, beforeAll, vi, afterEach } from "vitest";
 
 import { getRegExpThatMatchesAllOrgDomains } from "../../getNextjsOrgRewriteConfig";
 
@@ -232,6 +232,37 @@ describe("next.config.js - Org Rewrite", () => {
         expect(orgUserRouteMatch("/user*name")).toEqual(false);
         expect(orgUserRouteMatch("/user+name")).toEqual(false);
       });
+    });
+  });
+
+  describe("build optimization env toggles", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("enables source maps and type checking by default", async () => {
+      vi.stubEnv("SKIP_TYPECHECK", "");
+      vi.stubEnv("DISABLE_SOURCE_MAPS", "");
+      const { default: loadConfig } = await import("../../next.config");
+      const config = loadConfig("phase-production-build");
+      expect(config.productionBrowserSourceMaps).toBe(true);
+      expect(config.typescript?.ignoreBuildErrors).toBe(false);
+    });
+
+    it("skips type checking when SKIP_TYPECHECK=1", async () => {
+      vi.stubEnv("SKIP_TYPECHECK", "1");
+      vi.stubEnv("DISABLE_SOURCE_MAPS", "");
+      const { default: loadConfig } = await import("../../next.config");
+      const config = loadConfig("phase-production-build");
+      expect(config.typescript?.ignoreBuildErrors).toBe(true);
+    });
+
+    it("disables browser source maps when DISABLE_SOURCE_MAPS=1", async () => {
+      vi.stubEnv("SKIP_TYPECHECK", "");
+      vi.stubEnv("DISABLE_SOURCE_MAPS", "1");
+      const { default: loadConfig } = await import("../../next.config");
+      const config = loadConfig("phase-production-build");
+      expect(config.productionBrowserSourceMaps).toBe(false);
     });
   });
 });
