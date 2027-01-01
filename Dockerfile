@@ -16,7 +16,7 @@ COPY .yarn ./.yarn
 COPY --from=pruner /calcom/out/json/ ./
 COPY --from=pruner /calcom/out/yarn.lock ./yarn.lock
 RUN --mount=type=cache,id=cal-yarn-cache,target=/calcom/.yarn/cache,sharing=locked \
-  YARN_ENABLE_SCRIPTS=0 yarn install --immutable
+  yarn install --immutable --mode=skip-build
 
 FROM --platform=$BUILDPLATFORM deps AS builder
 
