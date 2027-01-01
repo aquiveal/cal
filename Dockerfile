@@ -16,7 +16,7 @@ COPY .yarn ./.yarn
 COPY --from=pruner /calcom/out/json/ ./
 COPY --from=pruner /calcom/out/yarn.lock ./yarn.lock
 RUN --mount=type=cache,id=cal-yarn-cache,target=/calcom/.yarn/cache,sharing=locked \
-  yarn install --immutable
+  YARN_ENABLE_SCRIPTS=0 yarn install --immutable
 
 FROM --platform=$BUILDPLATFORM deps AS builder
 
@@ -56,6 +56,7 @@ COPY --from=pruner /calcom/out/full/ ./
 COPY turbo.json i18n.json ./
 COPY scripts/seed-app-store.ts ./scripts/seed-app-store.ts
 
+RUN HUSKY=0 yarn rebuild
 RUN yarn workspace @calcom/prisma exec prisma generate
 RUN yarn workspace @calcom/trpc run build
 RUN NEXT_PUBLIC_EMBED_FINGER_PRINT="${EMBED_FINGERPRINT}" \
