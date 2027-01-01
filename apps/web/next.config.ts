@@ -221,6 +221,10 @@ const nextConfig = (phase: string): NextConfig => {
     );
   }
 
+  const skipTypecheck = process.env.SKIP_TYPECHECK === "1" || process.env.SKIP_TYPECHECK === "true";
+  const disableSourceMaps =
+    process.env.DISABLE_SOURCE_MAPS === "1" || process.env.DISABLE_SOURCE_MAPS === "true";
+
   return {
     output: process.env.BUILD_STANDALONE === "true" ? "standalone" : undefined,
     serverExternalPackages: [
@@ -236,7 +240,10 @@ const nextConfig = (phase: string): NextConfig => {
     experimental: {
       optimizePackageImports: ["@calcom/ui"],
     },
-    productionBrowserSourceMaps: true,
+    typescript: {
+      ignoreBuildErrors: skipTypecheck,
+    },
+    productionBrowserSourceMaps: !disableSourceMaps,
     transpilePackages: [
       "@calcom/app-store",
       "@calcom/dayjs",
