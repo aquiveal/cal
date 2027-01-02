@@ -6,15 +6,17 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates openssl \
   && rm -rf /var/lib/apt/lists/*
 
-FROM --platform=$BUILDPLATFORM base AS pruner
+FROM --platform=$BUILDPLATFORM base AS manifests
 COPY . .
-RUN npx --yes turbo@2.7.1 prune --scope=@calcom/web --scope=@calcom/trpc --docker
+RUN mkdir -p /calcom/manifests \
+  && find . -name "package.json" -not -path "./node_modules/*" -not -path "./.yarn/*" \
+    -exec cp --parents {} /calcom/manifests/ \;
 
 FROM --platform=$BUILDPLATFORM base AS deps
 COPY .yarnrc.yml ./
 COPY .yarn ./.yarn
-COPY --from=pruner /calcom/out/json/ ./
-COPY --from=pruner /calcom/out/yarn.lock ./yarn.lock
+COPY yarn.lock ./
+COPY --from=manifests /calcom/manifests/ ./
 RUN --mount=type=cache,id=cal-yarn-cache,target=/calcom/.yarn/cache,sharing=locked \
   yarn install --immutable --mode=skip-build
 
@@ -52,7 +54,8 @@ ENV NEXT_PUBLIC_WEBAPP_URL=http://NEXT_PUBLIC_WEBAPP_URL_PLACEHOLDER \
   DISABLE_SOURCE_MAPS=$DISABLE_SOURCE_MAPS \
   CSP_POLICY=$CSP_POLICY
 
-COPY --from=pruner /calcom/out/full/ ./
+COPY apps/web ./apps/web
+COPY packages ./packages
 COPY turbo.json i18n.json ./
 COPY scripts/seed-app-store.ts ./scripts/seed-app-store.ts
 
