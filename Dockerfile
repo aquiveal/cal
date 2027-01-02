@@ -18,7 +18,7 @@ COPY .yarn ./.yarn
 COPY yarn.lock ./
 COPY --from=manifests /calcom/manifests/ ./
 RUN --mount=type=cache,id=cal-yarn-cache,target=/calcom/.yarn/cache,sharing=locked \
-  yarn install --immutable --mode=skip-build
+  yarn install --mode=skip-build
 
 FROM --platform=$BUILDPLATFORM deps AS builder
 
